@@ -2,7 +2,7 @@ name: LED Studio
 version: "0.1.0"
 slug: led_studio
 description: Design 3D light effects and play them across Twinkly, WLED, Hue and Govee lights.
-url: https://github.com/NightStinks/LED-Studio
+url: https://github.com/NightStinks/led-studio-ha
 arch:
   - aarch64
   - amd64
@@ -22,14 +22,10 @@ ports:
   8097/tcp: 8097
 ports_description:
   8097/tcp: LED Studio and the phone remote (served on the host's network)
-# Home networks the Setup Wizard asks address by address, as well as by broadcast: up to four /24s.
-# Needed when your lights are on a different /24 from Home Assistant (a /22 or larger home network).
+# Home networks the Setup Wizard also asks address by address, as well as by broadcast: up to four /24s,
+# such as 192.168.4.0/24. Needed when your lights are on a different /24 from Home Assistant.
 options:
-  find_in:
-    - 192.168.4.0/24
-    - 192.168.5.0/24
-    - 192.168.6.0/24
-    - 192.168.7.0/24
+  find_in: []
 schema:
   find_in:
     - str
