@@ -1,3 +1,6 @@
+## 0.3.1
+- Saving an effect to a Twinkly set no longer switches the set over to it: whatever the set was showing carries on.
+
 ## 0.3.0
 - Save to the lights (remote: Timers and more → Saved to the lights): a design is stored on every Twinkly set
   (as one of its own effects) and on each WLED controller (as a GIF for WLED's Image effect). Playing it then

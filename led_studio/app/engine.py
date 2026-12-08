@@ -294,6 +294,7 @@ class Controller:
             raise ControllerError("%s already holds %d effects, the most it can keep" % (self.name, len(movies)))
         if int(listed.get("available_frames") or 0) < count:
             raise ControllerError("%s has room for %s more frames; this effect needs %d" % (self.name, listed.get("available_frames"), count))
+        was = self.call("GET", "led/mode")         # the firmware switches to an effect as it arrives: put back what was on
         self.call("POST", "movies/new", {"name": name[:31], "unique_id": uid, "descriptor_type": "rgbw_raw" if self.bytes_per_led == 4 else "rgb_raw",
                                           "leds_per_frame": self.leds, "frames_number": count, "fps": fps})
         self.call("POST", "movies/full", bytes(frames), timeout=60)
@@ -301,6 +302,14 @@ class Controller:
         have = next((m for m in movies if m.get("unique_id") == uid), None)
         if have is None or int(have.get("frames_number") or 0) != count:
             raise ControllerError("%s did not keep the effect" % self.name)
+        try:
+            back = next((m for m in movies if was.get("unique_id") and m.get("unique_id") == was.get("unique_id")), None)
+            if back is not None:
+                self.call("POST", "movies/current", {"id": back["id"]})
+            if was.get("mode") and was.get("mode") != self.call("GET", "led/mode").get("mode"):
+                self.call("POST", "led/mode", {"mode": was["mode"]})
+        except ControllerError as e:
+            note("%s: could not put back what it was showing after saving (%s)" % (self.name, e))
         return have["id"]
 
     def showing(self):
