@@ -9,13 +9,15 @@ A controller can drive several strips (its LED outputs) and can be split into na
 segment is set up here as a light of its own: its address is "<controller address>~<first LED>", so one
 controller can be several devices, each in its own scene, each bent into its own shape in the Scene Builder.
 
-Nothing here changes how a controller is set up. Nothing is stored on it.
+Nothing here changes how a controller is set up. The one thing ever stored on it is an effect saved to the
+lights (see "Effects saved to the lights" in engine.py): a GIF file, played by WLED's own "Image" effect.
 """
 import ipaddress
 import json
 import socket
 import struct
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 DDP_PORT = 4048
@@ -125,3 +127,78 @@ def packets(block, start, seq):
         # flags: version 1, and "push" on the last; sequence 1-15; data type 8-bit RGB; output id 1
         out.append(struct.pack("!BBBBIH", 0x41 if last else 0x40, seq, 0x0B, 1, offset + at, len(piece)) + bytes(piece))
     return out
+
+
+# ---------- effects saved to the lights: a GIF file, played by WLED's "Image" effect ----------
+IMAGE_FX = "Image"                  # the effect that plays /<segment name> when the name ends in .gif
+
+
+def post(ip, body, timeout=3.0):
+    """Sends a change of state (/json/state) and returns the state WLED answers with."""
+    body = dict(body, v=True)
+    req = urllib.request.Request("http://%s/json/state" % ip, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except (OSError, ValueError) as e:
+        raise WledError("%s did not take the change (%s)" % (ip, e.__class__.__name__))
+    return data if isinstance(data, dict) else {}
+
+
+def image_fx(ip):
+    """The number of the Image effect on this controller (its list differs between versions), or None."""
+    try:
+        with urllib.request.urlopen("http://%s/json/eff" % ip, timeout=3.0) as r:
+            names = json.loads(r.read().decode("utf-8", "replace"))
+        return names.index(IMAGE_FX)
+    except (OSError, ValueError):
+        return None
+
+
+def color_gamma(ip):
+    """The gamma WLED puts on colors before they reach the LEDs (1.0 when its correction is off)."""
+    try:
+        gc = (_get(ip, "json/cfg").get("light") or {}).get("gc") or {}
+        value = float(gc.get("col", 1.0))
+        return value if value > 1.0 else 1.0
+    except (WledError, ValueError, TypeError):
+        return 1.0
+
+
+def free_bytes(ip):
+    fs = info(ip).get("fs") or {}
+    return max(0, int(fs.get("t", 0)) - int(fs.get("u", 0))) * 1024
+
+
+def upload(ip, name, data, timeout=30.0):
+    """Puts a file on the controller, as its own file manager (/edit) does."""
+    boundary = uuid.uuid4().hex
+    body = (("--%s\r\nContent-Disposition: form-data; name=\"data\"; filename=\"/%s\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n" % (boundary, name)).encode() + data + ("\r\n--%s--\r\n" % boundary).encode())
+    req = urllib.request.Request("http://%s/upload" % ip, data=body, method="POST",
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            reply = r.read().decode("utf-8", "replace")
+    except OSError as e:
+        raise WledError("%s did not take the file (%s)" % (ip, e.__class__.__name__))
+    if "upload" not in reply.lower():
+        raise WledError("%s did not take the file: %s" % (ip, reply[:80]))
+
+
+def has_file(ip, name, size):
+    """True if the controller holds this file at this size (its file list, /edit?list=/)."""
+    try:
+        with urllib.request.urlopen("http://%s/edit?func=list" % ip, timeout=4.0) as r:
+            files = json.loads(r.read().decode("utf-8", "replace"))
+        return any(f.get("name", "").lstrip("/") == name and int(f.get("size", -1)) == size for f in files if isinstance(f, dict))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def delete(ip, name):
+    try:
+        urllib.request.urlopen("http://%s/edit?func=delete&path=/%s" % (ip, urllib.request.quote(name)), timeout=4.0).close()
+    except OSError:
+        pass

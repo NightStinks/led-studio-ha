@@ -149,10 +149,11 @@ class Controller:
         self.wait = TIMEOUT
 
     def _http(self, method, path, body=None):
-        data = None if body is None else json.dumps(body).encode()
+        raw = isinstance(body, (bytes, bytearray))       # an effect's frames, sent as they are
+        data = None if body is None else bytes(body) if raw else json.dumps(body).encode()
         req = urllib.request.Request("http://%s/xled/v1/%s" % (self.ip, path), data=data, method=method)
         if data is not None:
-            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Type", "application/octet-stream" if raw else "application/json")
         if self.token:
             req.add_header("X-Auth-Token", self.token)
         with OPENER.open(req, timeout=self.wait) as resp:
@@ -169,7 +170,7 @@ class Controller:
         self.token = reply["authentication_token"]
         self._http("POST", "verify", {"challenge-response": reply.get("challenge-response", "")})
 
-    def call(self, method, path, body=None, fresh=False, probe=False):
+    def call(self, method, path, body=None, fresh=False, probe=False, timeout=None):
         """One request, logging in first if needed and once more if the session has expired.
 
         A device that did not answer last time (unplugged, out of range) is not asked again from here: the call
@@ -180,7 +181,7 @@ class Controller:
         with self.lock:
             if self.down and not probe:                 # someone else found out while this call was waiting its turn
                 raise ControllerError("%s is not answering" % self.name)
-            self.wait = RETRY_TIMEOUT if probe else TIMEOUT
+            self.wait = timeout or (RETRY_TIMEOUT if probe else TIMEOUT)
             began = time.monotonic()
             try:
                 if fresh or not self.token:
@@ -277,6 +278,40 @@ class Controller:
     def check(self):
         """Asked now and then while nothing plays: is it still there? One that is not gets marked as away."""
         self.call("GET", "led/mode")
+
+    def store_movie(self, uid, name, frames, count, fps):
+        """Adds an effect to the ones stored on the device, unless one with this id is there already. Returns its
+        slot. Only the device's own "new effect" upload is used: a slot can never be overwritten or removed one by
+        one (the firmware only removes all of them at once, which this program never asks for), and the older
+        single-movie upload wipes every stored effect, so it is never used either."""
+        listed = self.call("GET", "movies")
+        movies = listed.get("movies", [])
+        have = next((m for m in movies if m.get("unique_id") == uid), None)
+        if have is not None:
+            return have["id"]
+        most = int(listed.get("max") or 16)
+        if len(movies) >= min(most, 16):
+            raise ControllerError("%s already holds %d effects, the most it can keep" % (self.name, len(movies)))
+        if int(listed.get("available_frames") or 0) < count:
+            raise ControllerError("%s has room for %s more frames; this effect needs %d" % (self.name, listed.get("available_frames"), count))
+        self.call("POST", "movies/new", {"name": name[:31], "unique_id": uid, "descriptor_type": "rgbw_raw" if self.bytes_per_led == 4 else "rgb_raw",
+                                          "leds_per_frame": self.leds, "frames_number": count, "fps": fps})
+        self.call("POST", "movies/full", bytes(frames), timeout=60)
+        movies = self.call("GET", "movies").get("movies", [])
+        have = next((m for m in movies if m.get("unique_id") == uid), None)
+        if have is None or int(have.get("frames_number") or 0) != count:
+            raise ControllerError("%s did not keep the effect" % self.name)
+        return have["id"]
+
+    def showing(self):
+        """(mode, unique id of the stored effect it plays)."""
+        mode = self.call("GET", "led/mode")
+        return mode.get("mode"), mode.get("unique_id")
+
+    def start_stored(self, slot, mode_too=True):
+        self.call("POST", "movies/current", {"id": slot})
+        if mode_too:
+            self.call("POST", "led/mode", {"mode": "movie"})
 
     def play_stored(self, uid):
         """Plays an effect that the lights' own app stored on the device."""
@@ -828,15 +863,21 @@ class WledLight:
         return "movie" if int(state.get("lor") or 0) else "rt"
 
     def _state(self, on):
+        """Switches the segments over this light's LEDs on or off. The controller's other segments (lights of
+        their own, perhaps in no scene at all) are left as they are."""
         try:
-            req = urllib.request.Request("http://%s/json/state" % self.host, data=json.dumps({"on": on}).encode(),
-                                         headers={"Content-Type": "application/json"}, method="POST")
-            urllib.request.urlopen(req, timeout=2.0).close()
-        except OSError as e:
+            state = wled._get(self.host, "json/state")
+            end = self.start + self.leds
+            mine = [int(x["id"]) for x in state.get("seg", []) if int(x.get("start", 0)) < end and int(x.get("stop", 0)) > self.start]
+            body = {"seg": [{"id": i, "on": on} for i in mine]}
+            if on:
+                body["on"] = True
+            wled.post(self.host, body)
+        except (wled.WledError, ValueError, TypeError, KeyError) as e:
             note("%s (%s) could not be switched %s: %s" % (self.name, self.host, "on" if on else "off", e))
 
     def set_mode(self, mode):
-        """Off switches the whole controller off; anything else but the feed hands it back to its own effect."""
+        """Off switches its segments off; anything else but the feed hands it back to its own effect."""
         if mode == "rt":
             return
         self.end_live()
@@ -1221,6 +1262,7 @@ class Streamer:
         """Starts streaming a design, or fades to it if something is already streaming."""
         if not CONTROLLERS:
             return ["The lights have not been set up yet. Open LED Studio on a computer to set them up."]
+        STORED.stop()                           # a saved effect the lights were playing by themselves ends here
         self.playlist = list(playlist) if playlist else None
         if seconds:
             self.seconds = seconds
@@ -1482,7 +1524,10 @@ def get_state():
     lead = next((results[c.name] for c in CONTROLLERS if c.name in results), None)
     # a design can be edited from the page when its script was sent along with it
     sorted_into = SCENE["categories"]()             # noqa: F821  the categories made in LED Studio, and what is in each
+    saved = saved_effects()
+    ours = {e["movie"]: uid for uid, e in saved.items()}            # a saved design's copy on the lights, by its stored id
     effects = [{"id": m["id"], "name": m.get("name") or "Design", "preview": preview_version(m["id"]), "library": True,
+                "saved": m["id"] in saved,
                 "editable": os.path.exists(os.path.join(LIBRARY, m["id"] + ".js")),
                 "cats": sorted_into["effects"].get(m.get("name") or "", [])}
                for m in library_designs()]
@@ -1497,11 +1542,13 @@ def get_state():
         if STREAMER.current and mode.get("mode") == "rt":
             current = STREAMER.current
         elif mode.get("mode") == "movie":
-            current = mode.get("unique_id")
+            current = ours.get(mode.get("unique_id"), mode.get("unique_id"))
         stored = [{"id": m.get("unique_id"), "name": m.get("name") or "Unnamed", "preview": preview_version(m.get("unique_id"))}
-                  for m in lead["movies"]]
+                  for m in lead["movies"] if m.get("unique_id") not in ours]          # saved designs show as themselves
         effects += [e for e in stored if e["id"] not in hidden]       # ones hidden on the remote stay on the lights, unlisted
         on_lights = [{"id": e["id"], "name": e["name"], "hidden": e["id"] in hidden} for e in stored]
+    if STORED.current and CONTROLLERS and CONTROLLERS[0].kind != "twinkly":     # a lead that cannot say what it plays
+        current, is_on = STORED.current, True
     finding, previewing = current == ENDS_ID, current == PREVIEW_ID
     if finding or previewing:
         current = None
@@ -1528,7 +1575,9 @@ def get_state():
             "stored": on_lights,                          # effects the Twinkly app put on the lights, and which are hidden here
             "brightness": brightness, "speed": round(STREAMER.speed * 100),
             "can_speed": current in library_ids,          # speed only applies to designs this program streams
-            "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)]}
+            "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)],
+            "saved": [{"id": uid, "name": e["name"], "seconds": e.get("seconds")} for uid, e in saved.items()],
+            "save_room": (16 - len(lead["movies"])) if lead and CONTROLLERS[0].kind == "twinkly" else None}
 
 
 BORROWED = {}           # what the tree was doing before a tool (strand ends, the studio's preview) took it over
@@ -1581,6 +1630,7 @@ def find_ends(on):
 def set_brightness(value):
     with ACTION:
         _, errors = on_all(lambda c: c.set_brightness(value))
+        STORED.set_level(value)
     return errors
 
 
@@ -1946,6 +1996,14 @@ def play(uid):
     with ACTION:
         pl = saved_playlist()
         pl["on"] = False                        # choosing a single design ends the playlist
+        if uid in saved_effects():              # saved to the lights: they play it themselves, nothing is streamed
+            STREAMER.stop()
+            remember(library=uid, playlist=pl)
+            problems = STORED.play(uid)
+            if not problems:
+                return []
+            note("Could not play the saved copy (%s): streaming it instead" % "; ".join(problems))
+            STORED.stop()
         if os.path.exists(os.path.join(LIBRARY, uid + ".bin")):
             remember(library=uid, playlist=pl)
             return STREAMER.play(uid)
@@ -1954,6 +2012,7 @@ def play(uid):
             c.play_stored(uid)
 
         STREAMER.stop()
+        STORED.stop()
         remember(library=None, playlist=pl)
         # followers first, then the leader, so the group starts together
         _, errors = on_all(start, CONTROLLERS[1:])
@@ -1966,12 +2025,330 @@ def power(turn_on):
         last, pl = recall().get("library"), saved_playlist()
         if turn_on and pl["on"]:
             return STREAMER.play(pl["ids"][0], pl["ids"], pl["seconds"])
+        if turn_on and last in saved_effects() and not STORED.play(last):
+            return []
         if turn_on and last and os.path.exists(os.path.join(LIBRARY, last + ".bin")):
             return STREAMER.play(last)
         STREAMER.stop()
+        STORED.stop(off=not turn_on)
         mode = "movie" if turn_on else "off"
         _, errors = on_all(lambda c: c.set_mode(mode))
         return errors
+
+
+# ---------- effects saved to the lights: they play by themselves, with nothing streamed ----------
+# A design saved to the lights is kept on every controller of the scene: on a Twinkly set as one of its stored
+# effects (the firmware's own "new effect" upload; a set keeps at most 16, and they can only be removed all at once,
+# from the Twinkly app), and on a WLED controller as a GIF played by WLED's own Image effect, across all of that
+# controller's LEDs in the scene. Playing it is then a few small requests: every controller starts at the same moment
+# and plays from its own memory. Every few minutes, at the end of a loop, they are all put back on frame 0 together,
+# so that their clocks never drift apart; and whatever else takes the lights over (Home Assistant, the Twinkly or
+# WLED app) simply wins: this sees it and steps aside.
+import gifmake
+import uuid
+
+SAVE_FPS = 20                   # a saved effect's rate: the Twinkly app's own, and a whole number of a GIF's time steps
+NUDGE_EVERY = 300               # seconds between putting every controller back on frame 0 together, at a loop's end
+CHECK_EVERY = 30                # seconds between looking that the lights still play it
+NUDGE_EARLY = 0.06              # requests take this long to land, roughly: sent this much before the loop ends
+SAVED_SPACE = uuid.UUID("6f1c9a52-5b0e-4c55-9a1f-1e5d57a0b3c1")
+
+
+def saved_effects():
+    """Designs saved to the lights: {design id: {"movie", "name", "seconds", "frames", "wled": {host: {...}}}}."""
+    have = {m["id"] for m in library_designs()}
+    return {uid: e for uid, e in (recall().get("saved") or {}).items()
+            if uid in have and isinstance(e, dict) and isinstance(e.get("movie"), str) and isinstance(e.get("wled"), dict)}
+
+
+def _resample(block, per, frames, fps, count):
+    """One controller's frames of a looping design, retimed to `count` frames (blending neighbours)."""
+    if count == frames:
+        return bytes(block)
+    out = bytearray()
+    for i in range(count):
+        pos = i * frames / count
+        a = int(pos)
+        mix = pos - a
+        here = block[a * per:(a + 1) * per]
+        if mix < 0.02:
+            out += here
+            continue
+        nxt = block[((a + 1) % frames) * per:((a + 1) % frames + 1) * per]
+        out += bytes(int(x + (y - x) * mix + 0.5) for x, y in zip(here, nxt))
+    return bytes(out)
+
+
+def _wled_groups():
+    """This scene's WLED lights, by controller: {host: [(index in CONTROLLERS, light)]}."""
+    groups = {}
+    for i, c in enumerate(CONTROLLERS):
+        if c.kind == "wled":
+            groups.setdefault(c.host, []).append((i, c))
+    return groups
+
+
+def _save_gif(host, members, blocks, count, movie):
+    """Puts the design on a WLED controller as a GIF covering all of its LEDs in this scene."""
+    first = min(c.start for _, c in members)
+    last = max(c.start + c.leds for _, c in members)
+    width = last - first
+    g = wled.color_gamma(host)                  # WLED corrects the GIF's colors itself: undo that, so it matches the stream
+    undo = bytes(min(255, int(round(255 * (v / 255.0) ** (1.0 / g)))) for v in range(256)) if g > 1.0 else bytes(range(256))
+    rows = []
+    for f in range(count):
+        row = bytearray(width * 3)
+        for i, c in members:
+            per = c.leds * 3
+            at = (c.start - first) * 3
+            row[at:at + per] = blocks[i][f * per:(f + 1) * per]
+        rows.append(bytes(row).translate(undo))
+    data = gifmake.make(rows, width, 100 // SAVE_FPS)
+    name = "ls-%s.gif" % movie[:8].lower()
+    if not wled.has_file(host, name, len(data)):
+        if wled.free_bytes(host) < len(data) + 48 * 1024:
+            raise ControllerError("The WLED controller at %s has no room left for this effect (%d KB)." % (host, len(data) // 1024))
+        wled.upload(host, name, data)
+        if not wled.has_file(host, name, len(data)):
+            raise ControllerError("The WLED controller at %s did not keep the effect." % host)
+    return {"file": name, "start": first, "stop": last}
+
+
+def save_to_lights(uid):
+    """Saves a design from the library onto every controller in this scene. Returns the problems met."""
+    uid = uid.upper()
+    meta = next((m for m in library_designs() if m["id"] == uid), None)
+    if not meta:
+        return ["That design is not in the library."]
+    others = [c.name for c in CONTROLLERS if c.kind not in ("twinkly", "wled")]
+    if others:
+        return ["Only Twinkly and WLED lights can keep an effect of their own, so this scene's cannot (%s)." % ", ".join(others)]
+    with open(os.path.join(LIBRARY, uid + ".bin"), "rb") as f:
+        data = f.read()
+    frames, fps = int(meta["frames"]), number(meta.get("fps"), 12.0, 1.0, 60.0)
+    count = max(2, int(round(frames * SAVE_FPS / fps)))
+    movie = str(uuid.uuid5(SAVED_SPACE, uid + ":" + hashlib.sha1(data + repr(fps).encode()).hexdigest())).upper()
+    blocks, at = [], 0
+    for size in FRAME_SIZES:
+        blocks.append(_resample(data[at:at + size * frames], size, frames, fps, count))
+        at += size * frames
+    name = (meta.get("name") or "Effect").strip()
+    index = {id(c): i for i, c in enumerate(CONTROLLERS)}
+    with ACTION:
+        _, problems = on_all(lambda c: c.store_movie(movie, name, blocks[index[id(c)]], count, SAVE_FPS),
+                             [c for c in CONTROLLERS if c.kind == "twinkly"])
+        files = {}
+        for host, members in _wled_groups().items():
+            try:
+                files[host] = _save_gif(host, members, blocks, count, movie)
+            except (wled.WledError, ControllerError) as e:
+                problems.append(str(e))
+        if problems:
+            return problems
+        with MEMORY_LOCK:
+            saved = recall().get("saved") or {}
+            old = saved.get(uid) or {}
+            for host, f in (old.get("wled") or {}).items():         # an older version of it: its GIF can go
+                if isinstance(f, dict) and f.get("file") and f.get("file") != (files.get(host) or {}).get("file"):
+                    wled.delete(host, f["file"])
+            saved[uid] = {"movie": movie, "name": name, "seconds": count / SAVE_FPS, "frames": count, "wled": files}
+            remember(saved=saved)
+    note('Saved "%s" to the lights: %d frames at %d a second, %s' % (name, count, SAVE_FPS, ", ".join(c.name for c in CONTROLLERS)))
+    return []
+
+
+class Stored:
+    """Plays a design saved to the lights, and keeps every controller on the same frame."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.current = None             # the design playing, or None
+        self.session = 0
+        self.plan = None                # what is playing where (see play())
+        self.put_back = {}              # host -> its segments as they were before, to be put back when this ends
+
+    def active(self):
+        return self.current is not None
+
+    def play(self, uid, adopt=False):
+        """Starts a saved design on every controller at the same moment. With adopt, the lights already play it
+        (the server restarted): they are only put back on frame 0 together. Returns the problems met."""
+        entry = saved_effects().get(uid)
+        if not entry:
+            return ["That effect is not saved to the lights."]
+        twinklies = [c for c in CONTROLLERS if c.kind == "twinkly"]
+        groups = _wled_groups()
+        if set(groups) != set(entry["wled"]):
+            return ["The lights have changed since this effect was saved: save it again."]
+
+        def slot(c):
+            movies = c.call("GET", "movies").get("movies", [])
+            have = next((m for m in movies if m.get("unique_id") == entry["movie"]), None)
+            if have is None:
+                raise ControllerError("%s no longer has this effect stored" % c.name)
+            return have["id"]
+        slots, problems = on_all(slot, twinklies)
+        level = number(recall().get("level", 100), 100, 1, 100)
+        hosts = {}
+        for host, f in entry["wled"].items():
+            try:
+                fx = wled.image_fx(host)
+                if fx is None:
+                    raise wled.WledError("%s has no Image effect" % host)
+                segs = [s for s in wled._get(host, "json/state").get("seg", []) if int(s.get("stop", 0)) > int(s.get("start", 0))]
+                over = [s for s in segs if int(s["start"]) < f["stop"] and int(s["stop"]) > f["start"]]
+                lead = next((s for s in over if int(s["start"]) == f["start"]), over[0] if over else None)
+                if lead is None:
+                    raise wled.WledError("no segment covers its LEDs")
+                hosts[host] = {"seg": int(lead["id"]), "fx": fx, "file": f["file"], "others": [int(s["id"]) for s in over if s is not lead]}
+                if host not in self.put_back and not str(lead.get("n") or "").startswith("ls-"):
+                    keep = ("id", "start", "stop", "n", "fx", "sx", "ix", "pal", "c1", "c2", "c3", "on", "bri", "col")
+                    self.put_back[host] = [{k: s[k] for k in keep if k in s} for s in over]
+            except (wled.WledError, ValueError, TypeError, KeyError) as e:
+                problems.append("WLED at %s: %s" % (host, e))
+        if problems:
+            return problems
+        with self.lock:
+            self.session += 1
+            mine = self.session
+            self.current = uid
+            self.plan = {"entry": entry, "slots": {c.name: slots[c.name] for c in twinklies}, "twinklies": twinklies, "hosts": hosts}
+        if adopt:
+            self._fire(restart=True)
+        else:
+            bri = int(round(level * 255 / 100))
+
+            def take(host, h):
+                body = {"on": True, "tt": 0, "seg": [{"id": h["seg"], "start": entry["wled"][host]["start"], "stop": entry["wled"][host]["stop"],
+                                                       "n": h["file"], "fx": h["fx"], "sx": 128, "ix": 0, "on": True, "bri": bri, "frz": False,
+                                                       "rev": False, "mi": False, "grp": 1, "spc": 0, "of": 0}]
+                        + [{"id": o, "on": False} for o in h["others"]]}
+                wled.post(host, body)
+            self._fire(start=take)
+        remember(playing=True)
+        threading.Thread(target=self._watch, args=(mine,), daemon=True).start()
+        note('Playing "%s" from the lights themselves (saved effect, %.1f s loop)' % (entry["name"], entry["seconds"]))
+        return []
+
+    def _fire(self, start=None, restart=False):
+        """Sends every controller its request at the same moment. Returns the time they were sent."""
+        plan = self.plan
+        go, jobs, errors = threading.Event(), [], []
+
+        def run(fn):
+            go.wait()
+            try:
+                fn()
+            except (ControllerError, wled.WledError) as e:
+                errors.append(str(e))
+        for c in plan["twinklies"]:
+            slot = plan["slots"][c.name]
+            jobs.append(threading.Thread(target=run, args=((lambda c=c, slot=slot: c.start_stored(slot, mode_too=not restart)),), daemon=True))
+        for host, h in plan["hosts"].items():
+            if restart:     # the Image effect is put back on frame 0 by switching the segment's effect away and straight back
+                fn = (lambda host=host, h=h: wled.post(host, {"tt": 0, "seg": [{"id": h["seg"], "fx": 0}, {"id": h["seg"], "fx": h["fx"]}]}))
+            else:
+                fn = (lambda host=host, h=h: start(host, h))
+            jobs.append(threading.Thread(target=run, args=(fn,), daemon=True))
+        for j in jobs:
+            j.start()
+        time.sleep(0.02)
+        sent = time.monotonic()
+        go.set()
+        for j in jobs:
+            j.join(10)
+        if errors:
+            note("Saved effect: some lights did not answer: " + "; ".join(errors))
+        with self.lock:
+            if self.plan is plan:
+                plan["t0"] = sent + NUDGE_EARLY
+        return sent
+
+    def still_ours(self):
+        """False once something else has taken the lights over. A light that does not answer is not counted."""
+        plan = self.plan
+        if not plan:
+            return False
+        for c in plan["twinklies"][:1]:
+            try:
+                mode, showing = c.showing()
+                if mode != "movie" or showing != plan["entry"]["movie"]:
+                    return False
+            except ControllerError:
+                pass
+        for host, h in plan["hosts"].items():
+            try:
+                state = wled._get(host, "json/state")
+                seg = next((s for s in state.get("seg", []) if int(s.get("id", -1)) == h["seg"]), None)
+                if not state.get("on") or not seg or seg.get("n") != h["file"] or int(seg.get("fx", -1)) != h["fx"] or not seg.get("on"):
+                    return False
+            except (wled.WledError, ValueError, TypeError):
+                pass
+        return True
+
+    def _watch(self, mine):
+        last_nudge = last_check = time.monotonic()
+        while SCENE.get("alive", True) and self.session == mine:        # noqa: F821
+            time.sleep(0.5)
+            plan = self.plan
+            if not plan or "t0" not in plan:
+                continue
+            now, loop = time.monotonic(), max(0.1, plan["entry"]["seconds"])
+            if now - last_check >= CHECK_EVERY:
+                last_check = now
+                if not self.still_ours():
+                    note('Something else took the lights over: "%s" is no longer kept in step' % plan["entry"]["name"])
+                    self.stop(put_back=False, mine=mine)
+                    return
+            k = math.ceil((now - plan["t0"]) / loop)
+            boundary = plan["t0"] + k * loop
+            if boundary - last_nudge >= NUDGE_EVERY and boundary - now < 2.0:
+                if not self.still_ours():
+                    self.stop(put_back=False, mine=mine)
+                    return
+                time.sleep(max(0.0, boundary - NUDGE_EARLY - time.monotonic()))
+                if self.session != mine:
+                    return
+                self._fire(restart=True)
+                last_nudge = boundary
+                last_check = time.monotonic()
+
+    def set_level(self, value):
+        """Brightness, for the WLED part (each Twinkly set is dimmed as a whole, as always)."""
+        plan = self.plan
+        if not plan:
+            return
+        for host, h in plan["hosts"].items():
+            try:
+                wled.post(host, {"seg": [{"id": h["seg"], "bri": int(round(value * 255 / 100))}]})
+            except wled.WledError as e:
+                note("Saved effect: could not dim %s: %s" % (host, e))
+
+    def stop(self, put_back=True, off=False, mine=None):
+        """Stops keeping a saved design in step. With put_back, each WLED controller's segments go back to how
+        they were before (switched off, with off), if they still show the design."""
+        with self.lock:
+            if mine is not None and self.session != mine:
+                return
+            plan, self.plan, self.current = self.plan, None, None
+            self.session += 1
+            backs, self.put_back = self.put_back, {}
+        if not plan or not put_back:
+            return
+        for host, h in plan["hosts"].items():
+            segs = backs.get(host)
+            if not segs:
+                continue
+            try:
+                state = wled._get(host, "json/state")
+                seg = next((s for s in state.get("seg", []) if int(s.get("id", -1)) == h["seg"]), None)
+                if seg and seg.get("n") == h["file"]:
+                    wled.post(host, {"tt": 0, "seg": [dict(s, on=False) if off else s for s in segs]})
+            except (wled.WledError, ValueError, TypeError) as e:
+                note("Saved effect: could not put %s back: %s" % (host, e))
+
+
+STORED = Stored()
 
 
 # ---------- LED Studio: the simulator and effect editor, served from /studio/ ----------
@@ -3105,6 +3482,8 @@ def apply_action(path, body):
         return set_hidden(body["id"], body["on"])
     if path == "/api/favorite" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]) and isinstance(body.get("on"), bool):
         return set_favorite(body["id"], body["on"])
+    if path == "/api/save" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
+        return save_to_lights(body["id"])
     return None
 
 
@@ -3471,6 +3850,17 @@ def resume():
     """After a restart, carry on streaming the design that was playing, if the lights are still in live mode."""
     last, pl = recall().get("library"), saved_playlist()
     if not CONTROLLERS:
+        return
+    saved = saved_effects()
+    if not pl["on"] and last in saved:          # a saved effect: if the lights still play it, keep it in step again
+        time.sleep(3)
+        lead = next((c for c in CONTROLLERS if c.kind == "twinkly"), None)
+        try:
+            if lead is None or lead.showing() == ("movie", saved[last]["movie"]):
+                with ACTION:
+                    STORED.play(last, adopt=lead is not None)
+        except ControllerError:
+            pass
         return
     if not pl["on"] and (not last or not os.path.exists(os.path.join(LIBRARY, last + ".bin"))):
         return

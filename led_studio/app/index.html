@@ -259,9 +259,13 @@
   .sched .remove svg { width: 13px; height: 13px; }
   .ghost { display: block; width: 100%; padding: 12px; border-radius: 12px; font-weight: 500; font-size: 14.5px; color: var(--text); background: var(--panel-2); text-align: center; text-decoration: none; }
   .ghost + .ghost { margin-top: 8px; }
-  #stored-list .line span { flex: 1; font-size: 14.5px; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #save-list .line span, #stored-list .line span { flex: 1; font-size: 14.5px; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #stored-list .line.off span { color: var(--muted); }
   #stored-list button { flex: none; padding: 8px 14px; border-radius: 10px; font-size: 13.5px; font-weight: 500; color: var(--text); background: var(--panel-2); }
+  #save-list .line small { flex: none; color: var(--muted); font-size: 13px; }
+  #save-new { display: flex; gap: 8px; margin-top: 10px; }
+  #save-new select { flex: 1; min-width: 0; font: inherit; font-size: 15px; color: var(--text); background: var(--panel-2); border: 0; border-radius: 10px; padding: 8px 10px; }
+  #save-new button { flex: none; padding: 8px 16px; border-radius: 10px; font-weight: 600; font-size: 14px; color: var(--text); background: var(--panel-2); }
   #as-new { display: flex; gap: 8px; margin-bottom: 10px; }
   #as-new input { flex: 1; }
   #as-new .primary { width: auto; margin: 0; padding: 0 20px; flex: none; }
@@ -420,6 +424,13 @@
         <select id="transition"></select>
       </div>
     </section>
+
+    <div id="save-block" hidden>
+      <h3>Saved to the lights</h3>
+      <section class="panel" id="save-list"></section>
+      <div id="save-new"><select id="save-pick" aria-label="Design to save to the lights"></select><button type="button" id="save-go">Save</button></div>
+      <p class="hint" id="save-note"></p>
+    </div>
 
     <div id="stored-block" hidden>
       <h3>Effects stored on the lights</h3>
@@ -1119,7 +1130,7 @@
   // ---- timers, transitions and backup ----
   const TRANSITION_NAMES = { fade: 'Fade', rise: 'Rise from the bottom', fall: 'Fall from the top', spin: 'Sweep round', spiral: 'Spiral', sparkle: 'Sparkle', random: 'A different one each time' };
   const X_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
-  let moreHeld = 0, schedKey = null, storedKey = null;
+  let moreHeld = 0, schedKey = null, storedKey = null, savedKey = null;
 
   function schedChoices(s) {
     const list = [['off|', 'Turn the lights off'], ['on|', 'Turn on, as they were'], ['on|playlist', 'Start the playlist']];
@@ -1175,6 +1186,34 @@
       for (const e of s.schedule) { addSchedRow(s, e); }
       drawSchedEmpty();
     }
+    // designs saved to the lights: they play from the lights' own memory, with nothing streamed
+    const saved = s.saved || [], savedSig = JSON.stringify([saved, s.effects.filter((e) => e.library).map((e) => e.id + e.name), s.save_room]);
+    $('save-block').hidden = s.setup === false;
+    if (savedSig !== savedKey) {
+      savedKey = savedSig;
+      const box = $('save-list');
+      box.textContent = '';
+      box.hidden = !saved.length;
+      for (const e of saved) {
+        const row = document.createElement('div'), name = document.createElement('span'), len = document.createElement('small');
+        row.className = 'line';
+        name.textContent = e.name;
+        len.textContent = e.seconds ? Math.round(e.seconds) + ' s loop' : '';
+        row.append(name, len);
+        box.append(row);
+      }
+      const pick = $('save-pick');
+      pick.textContent = '';
+      for (const e of s.effects.filter((x) => x.library && !x.saved)) {
+        const o = document.createElement('option');
+        o.value = e.id; o.textContent = e.name;
+        pick.append(o);
+      }
+      $('save-go').disabled = !pick.options.length || s.save_room === 0;
+      $('save-note').textContent = 'A saved design plays from the lights\' own memory: nothing is streamed, and it keeps going if this server stops. '
+        + (s.save_room === null || s.save_room === undefined ? '' : 'Each Twinkly set keeps at most 16 effects (' + s.save_room + ' places left on the first); ')
+        + 'a Twinkly set can only clear its effects all at once, from the Twinkly app.';
+    }
     // effects the Twinkly app stored on the lights: each can be hidden from this remote, or shown again
     const stored = s.stored || [], storedSig = JSON.stringify(stored);
     $('stored-block').hidden = !stored.length;
@@ -1195,6 +1234,19 @@
     }
     $('sched-note').textContent = 'These happen every day. The remote\'s own clock says ' + s.clock + '; if that is not the time where you are, the server\'s time zone needs setting.';
   }
+  $('save-go').addEventListener('click', async () => {
+    const pick = $('save-pick'), id = pick.value, name = pick.options[pick.selectedIndex] ? pick.options[pick.selectedIndex].textContent : '';
+    if (!id || !confirm('Save "' + name + '" to the lights?\n\nIt takes one of the places for effects on each Twinkly set for good (they can only be cleared all at once, from the Twinkly app), and a little room on the WLED controller.')) { return; }
+    const btn = $('save-go'), giveUp = new AbortController(), timer = setTimeout(() => giveUp.abort(), 240000);
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try {
+      const res = await fetch('api/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }), signal: giveUp.signal });
+      const s = await res.json();
+      if (s.effects) { savedKey = null; show(s); drawMore(s); }
+      $('save-note').textContent = s.problems && s.problems.length ? s.problems.join('\n') : '"' + name + '" is saved to the lights.';
+    } catch (err) { $('save-note').textContent = 'Saving did not finish. Try again: what is already on the lights is kept.'; }
+    finally { clearTimeout(timer); btn.textContent = 'Save'; btn.disabled = false; }
+  });
   function openMore() { if (!state) { return; } schedKey = null; moreHeld = 0; $('more-sheet').hidden = false; document.body.style.overflow = 'hidden'; drawMore(state); refresh(); }
   function closeMore() { $('more-sheet').hidden = true; document.body.style.overflow = ''; }
 
