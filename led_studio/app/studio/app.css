@@ -641,6 +641,12 @@ label.wz-field.check input { margin-top: 2px; accent-color: var(--accent); }
 .ed-block .ed-far { padding: 0 12px 10px 34px; font-size: 12.5px; color: var(--muted); }
 .ed-strays { max-height: 132px; margin: 0 8px 10px; padding: 2px 10px 9px; overflow-y: auto; background: var(--pit); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; }
 .ed-strays[hidden] { display: none; }
+.ed-line-body { display: grid; gap: 8px; padding: 0 12px 12px 12px; }
+.ed-line-body select { width: 100%; }
+.ed-line-lock { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.ed-line-lock.off { opacity: .55; cursor: default; }
+.ed-line-lock input { margin-top: 2px; accent-color: var(--accent); }
+.ed-strip-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
 #work-back[hidden] { display: none; }
 #work-back[hidden] + .work-title { padding-left: 22px; border-left: 0; }
 #work-back[hidden] + .work-title h2 { font-size: 25px; font-weight: 600; letter-spacing: -.03em; }

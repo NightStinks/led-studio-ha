@@ -1490,7 +1490,92 @@ async function saveLayout(path, body) {
 //   Move lights        drag any light to where it really is
 // Nothing is saved until "Save map". Saving goes through the server, which keeps the map as it was first read
 // and a dated copy of each one it replaces; "Go back to the original map" brings the first one back.
-const editor = { open: false, wasTurning: false, flatShown: null, flatten: false, strays: false, hand: false, moved: new Map(), found: [], drag: null, turning: null };
+const editor = { open: false, wasTurning: false, flatShown: null, flatten: false, strays: false, hand: false, moved: new Map(), found: [], drag: null, turning: null,
+  strip: null, stripLock: true };      // strip: the offset of the strip being placed as a line, or null
+
+// ---------- placing a strip as a line ----------
+// A strip (a WLED output or segment, or a Govee light) has no map of its own: it is a straight run of evenly spread
+// lights. Here it is placed as a line is in a drawing program: drag an end to aim it (and, unless its real length
+// is kept, to stretch it), or anywhere along it to move the whole strip. Its lights stay straight and even.
+const LINE_TYPES = ['wled', 'govee'];
+
+// The strips in this scene: { name, offset, leds, cm } (cm: the distance between its lights, 0 if not known).
+function lineStrips() {
+  const L = state.layout, here = (scenes.list.find((x) => x.id === scenes.current) || {}).devices || [];
+  return (L.devices || []).map((d) => {
+    const dev = here.find((x) => x.ip === d.ip) || {};
+    return { name: d.name, offset: d.offset, leds: d.leds, type: dev.type || '', cm: Number(dev.spacing) || 0 };
+  }).filter((d) => LINE_TYPES.includes(d.type) && d.leds >= 2);
+}
+
+// Where a light is drawn (the picture stretches the map's height and depth) and back again.
+const shown = (r) => [r[0], r[1] * viewer.opts.yScale, (viewer.opts.mirror ? r[2] : -r[2]) * (viewer.opts.zScale || 1)];
+const unshown = (p) => [p[0], p[1] / viewer.opts.yScale, (viewer.opts.mirror ? p[2] : -p[2]) / (viewer.opts.zScale || 1)];
+const gap = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+const median = (v) => { const s = v.filter((x) => x > 0 && isFinite(x)).sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0; };
+
+// Metres per unit of the picture, worked out from the other lights in the scene whose spacing is known (each
+// Twinkly string's lights are a known distance apart along their wire). 0 when nothing in the scene says.
+function metresPerUnit(coords) {
+  const here = (scenes.list.find((x) => x.id === scenes.current) || {}).devices || [], L = state.layout, ratios = [];
+  for (const d of L.devices || []) {
+    const dev = here.find((x) => x.ip === d.ip);
+    if (!dev || LINE_TYPES.includes(dev.type) || !(Number(dev.spacing) > 0)) { continue; }
+    const steps = [];
+    for (const [a, n] of L.strings || []) {
+      for (let i = Math.max(a, d.offset); i + 1 < Math.min(a + n, d.offset + d.leds); i++) {
+        steps.push(gap(shown(coords.slice(3 * i, 3 * i + 3)), shown(coords.slice(3 * i + 3, 3 * i + 6))));
+      }
+    }
+    const step = median(steps);
+    if (step > 0) { ratios.push(Number(dev.spacing) / 100 / step); }
+  }
+  return median(ratios);
+}
+
+// The two ends of a strip in the map as edited, in the map's own terms.
+function stripEnds(S, c) {
+  return [c.slice(3 * S.offset, 3 * S.offset + 3), c.slice(3 * (S.offset + S.leds - 1), 3 * (S.offset + S.leds))];
+}
+
+// Spreads a strip's lights evenly from end a to end b.
+function setLine(S, a, b) {
+  if (isFlat(state.layout.coords)) { a = [a[0], a[1], 0]; b = [b[0], b[1], 0]; }      // a flat map stays flat
+  for (let i = 0; i < S.leds; i++) {
+    const t = i / (S.leds - 1);
+    editor.moved.set(S.offset + i, [0, 1, 2].map((k) => +(a[k] + (b[k] - a[k]) * t).toFixed(5)));
+  }
+}
+
+// End b moved to keep its direction from a but at the strip's real length (as drawn), if that is known.
+function atRealLength(S, a, b, c) {
+  const per = metresPerUnit(c), want = per > 0 && S.cm > 0 ? (S.leds - 1) * S.cm / 100 / per : 0;
+  if (!want) { return b; }
+  const pa = shown(a), pb = shown(b), len = gap(pa, pb);
+  const dir = len > 1e-6 ? pb.map((v, k) => (v - pa[k]) / len) : [1, 0, 0];
+  return unshown(pa.map((v, k) => v + dir[k] * want));
+}
+
+function currentStrip() { return lineStrips().find((S) => S.offset === editor.strip) || null; }
+
+function holdStill(on) {
+  if (on && editor.turning === null) { editor.turning = viewer.opts.autoRotate; viewer.setOption('autoRotate', false); }       // a turning picture cannot be dragged on
+  if (!on && editor.turning !== null && !editor.hand && editor.strip === null) { viewer.setOption('autoRotate', editor.turning); editor.turning = null; }
+  const box = document.querySelector('[data-opt="autoRotate"]');
+  if (box) { box.checked = viewer.opts.autoRotate; }
+}
+
+function chooseStrip(offset) {
+  editor.strip = offset;
+  holdStill(offset !== null);
+  $('#view').style.cursor = offset !== null || editor.hand ? 'crosshair' : '';
+  const S = currentStrip();
+  if (S && editor.stripLock) {                          // straight away at its real length, from where its first light is
+    const c = editedCoords(), [a, b] = stripEnds(S, c);
+    setLine(S, a, atRealLength(S, a, b, c));
+  }
+  run(true);
+}
 
 function editedCoords() {
   const c = state.layout.coords.slice();
@@ -1535,6 +1620,10 @@ function paintEditor() {
     else { data.set([255, 30, 20, 0], s.led * 4); data.set([90, 0, 0, 0], (n + s.led) * 4); }
   }
   for (const led of editor.moved.keys()) { for (const f of [0, 1]) { data.set([255, 170, 40, 0], (f * n + led) * 4); } }
+  const S = editor.strip !== null ? currentStrip() : null;
+  if (S) {                                                  // the strip being placed: blue, its first light green, its last red
+    for (let i = 0; i < S.leds; i++) { for (const f of [0, 1]) { data.set(i === 0 ? [40, 230, 90, 0] : i === S.leds - 1 ? [255, 60, 50, 0] : [60, 150, 255, 0], (f * n + S.offset + i) * 4); } }
+  }
   state.anim = { fps: 2, frameCount: 2, ledCount: n, data };
   const edited = Float64Array.from(editedCoords());
   viewer.coords = edited;
@@ -1547,6 +1636,10 @@ function paintEditor() {
   if (editor.found.length) { parts.push(`${editor.found.length} stray light${editor.found.length === 1 ? '' : 's'}${editor.strays ? (fixable ? ' put back in line (green)' : '') : ' (blinking red)'}`); }
   if (editor.moved.size) { parts.push(`${editor.moved.size} moved by hand (amber)`); }
   if (editor.flatten) { parts.push('shown flat'); }
+  if (S) {
+    const per = metresPerUnit(Array.from(edited)), [a, b] = stripEnds(S, Array.from(edited)), long = gap(shown(a), shown(b));
+    parts.unshift(`${S.name}: ${per > 0 ? Math.round(long * per * 100) + ' cm long on the map' : 'placed'}${per > 0 && S.cm > 0 ? ' (really ' + Math.round((S.leds - 1) * S.cm) + ' cm)' : ''}`);
+  }
   setStatus((parts.join(' · ') || 'This is the map as it is saved.') + (changed ? ' · not saved yet' : ''));
 }
 
@@ -1554,7 +1647,8 @@ function paintEditor() {
 function closeEditor() {
   if (editor.turning !== null) { viewer.setOption('autoRotate', editor.turning); editor.turning = null; }
   const dirty = editor.moved.size || editor.flatten || editor.strays || editor.hand;
-  editor.flatten = editor.strays = editor.hand = false; editor.moved.clear(); editor.found = []; editor.drag = null;
+  editor.flatten = editor.strays = editor.hand = false; editor.moved.clear(); editor.found = []; editor.drag = null; editor.strip = null;
+  $('#view').style.cursor = '';
   if (dirty && state.coords) { viewer.coords = state.coords; shapeEditor(!!state.flat, state.coords); viewer.rebuild(); }
   editor.flatShown = null;
   if (editor.open) {
@@ -1569,11 +1663,8 @@ function closeEditor() {
 
 function setHand(on) {
   editor.hand = on;
-  if (on && editor.turning === null) { editor.turning = viewer.opts.autoRotate; viewer.setOption('autoRotate', false); }       // a turning picture cannot be dragged on
-  if (!on && editor.turning !== null) { viewer.setOption('autoRotate', editor.turning); editor.turning = null; }
-  const box = document.querySelector('[data-opt="autoRotate"]');
-  if (box) { box.checked = viewer.opts.autoRotate; }
-  $('#view').style.cursor = on ? 'crosshair' : '';
+  holdStill(on);
+  $('#view').style.cursor = on || editor.strip !== null ? 'crosshair' : '';
 }
 
 // For a question about leaving the editor: saves the map, and says whether that worked.
@@ -1651,6 +1742,33 @@ function runStrays() {
   };
   toggle('Flatten', already ? 'This map is already flat.' : 'Every light at the same depth: for lights on a wall, a window, a fence or a mantelpiece.', editor.flatten, (v) => { editor.flatten = v; paintEditor(); }, already);
   toggle('Manually adjust individual LED', 'Drag any light to where it really is. Drag the empty space to turn the picture; the wheel zooms.', editor.hand, (v) => { setHand(v); paintEditor(); });
+  const strips = lineStrips();
+  if (strips.length) {
+    const S = currentStrip(), per = metresPerUnit(editedCoords());
+    const pick = el('select', { id: 'ed-strip' });
+    pick.setAttribute('aria-label', 'Strip to place');
+    pick.add(new Option('Choose a strip…', ''));
+    for (const d of strips) { pick.add(new Option(`${d.name} (${d.leds} lights)`, String(d.offset), false, d.offset === editor.strip)); }
+    pick.addEventListener('change', () => chooseStrip(pick.value === '' ? null : Number(pick.value)));
+    const lock = el('input', { type: 'checkbox', checked: editor.stripLock, disabled: !(per > 0 && S && S.cm > 0) });
+    lock.addEventListener('change', () => { editor.stripLock = lock.checked; if (lock.checked) { chooseStrip(editor.strip); } });
+    const real = S && S.cm > 0 ? `${Math.round((S.leds - 1) * S.cm)} cm: ${S.leds} lights at ${Math.round(100 / S.cm)} a metre` : 'its real length';
+    const buttons = el('div', { className: 'ed-strip-buttons' });
+    const button = (label, fn) => { const b = el('button', { type: 'button', textContent: label, disabled: !S }); b.addEventListener('click', fn); buttons.append(b); };
+    button('Flip ends', () => { const c = editedCoords(), [a, b] = stripEnds(S, c); setLine(S, b, a); run(true); });
+    button('Level', () => { const c = editedCoords(), [a, b] = stripEnds(S, c), pa = shown(a), pb = shown(b), l = gap(pa, pb);
+      const flat = Math.hypot(pb[0] - pa[0], pb[2] - pa[2]) || 1;
+      setLine(S, a, unshown([pa[0] + (pb[0] - pa[0]) / flat * l, pa[1], pa[2] + (pb[2] - pa[2]) / flat * l])); run(true); });
+    button('Upright', () => { const c = editedCoords(), [a, b] = stripEnds(S, c), pa = shown(a), l = gap(pa, shown(b));
+      setLine(S, a, unshown([pa[0], pa[1] + l, pa[2]])); run(true); });
+    box.append(el('div', { className: 'ed-block ed-line' },
+      el('div', { className: 'ed-toggle' }, el('span', {}, el('b', { textContent: 'Place a strip' }),
+        el('small', { textContent: 'Drag the green or red end to aim it, or anywhere along it to move it. It stays straight, its lights evenly spread. Turn the picture to place it in depth.' }))),
+      el('div', { className: 'ed-line-body' }, pick,
+        el('label', { className: 'ed-line-lock' + (lock.disabled ? ' off' : '') }, lock,
+          el('span', { textContent: lock.disabled && S && !(per > 0) ? 'Keep its real length (needs a Twinkly set in this scene to measure against)' : `Keep its real length (${real})` })),
+        buttons)));
+  }
   // Fix stray lights: the tick box, how far out counts as a stray, and the lights found, in a window of their own
   // that scrolls so a long list does not push the buttons off the screen.
   const setting = state.settings[0];
@@ -1710,12 +1828,14 @@ function runStrays() {
 // the depth it was at as seen from where the camera is.
 function bindEditorDrag() {
   const canvas = $('#view');
-  const inEditor = () => ui.page === 'work' && state.current && state.current.id === 'tool:strays' && editor.hand;
-  const moveTo = (led, dx, dy) => {
+  const inEditor = () => ui.page === 'work' && state.current && state.current.id === 'tool:strays' && (editor.hand || editor.strip !== null);
+  const moveTo = (led, dx, dy) => movePoint([viewer.pos[3 * led], viewer.pos[3 * led + 1], viewer.pos[3 * led + 2]], dx, dy);
+  // Where a point drawn at p (as the picture draws it) goes when the mouse moves dx, dy: across the screen, at the
+  // depth it is at as seen from the camera. Returned in the map's own terms.
+  const movePoint = (p, dx, dy) => {
     const v = viewer, cp = Math.cos(v.pitch), z = [Math.sin(v.yaw) * cp, Math.sin(v.pitch), Math.cos(v.yaw) * cp];
     const xl = Math.hypot(z[2], z[0]) || 1, x = [z[2] / xl, 0, -z[0] / xl], y = [z[1] * x[2], z[2] * x[0] - z[0] * x[2], -z[1] * x[0]];
     const at = [v.pan[0], v.opts.yScale * 0.5 + v.pan[1], v.pan[2]], eye = at.map((a, k) => a + z[k] * v.dist);
-    const p = [v.pos[3 * led], v.pos[3 * led + 1], v.pos[3 * led + 2]];
     const away = (eye[0] - p[0]) * z[0] + (eye[1] - p[1]) * z[1] + (eye[2] - p[2]) * z[2];
     const k = Math.max(0.05, away) * Math.tan(0.35) * 2 / (canvas.clientHeight || 1);
     const q = p.map((a, i) => a + x[i] * dx * k - y[i] * dy * k), keep = (n) => Math.max(-3, Math.min(3, +n.toFixed(5)));
@@ -1725,15 +1845,39 @@ function bindEditorDrag() {
     if (!inEditor() || e.button !== 0) { return; }
     const r = canvas.getBoundingClientRect(), led = viewer.pick(e.clientX - r.left, e.clientY - r.top);
     if (led < 0) { return; }                              // not on a light: the picture turns as usual
+    const S = editor.strip !== null ? currentStrip() : null;
+    const part = S && led >= S.offset && led < S.offset + S.leds ? (led === S.offset ? 'a' : led === S.offset + S.leds - 1 ? 'b' : 'move') : null;
+    if (!part && !editor.hand) { return; }                // placing a strip: only its own lights can be taken hold of
     e.stopImmediatePropagation();
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
-    editor.drag = { led, x: e.clientX, y: e.clientY };
+    editor.drag = { led, x: e.clientX, y: e.clientY, strip: part ? S : null, part, at: [viewer.pos[3 * led], viewer.pos[3 * led + 1], viewer.pos[3 * led + 2]] };
   }, true);
   canvas.addEventListener('pointermove', (e) => {
     const d = editor.drag;
     if (!d) { return; }
     e.stopImmediatePropagation();
+    if (d.strip) {
+      // The point under the mouse is followed, not the light: a strip kept at its real length cannot always reach it.
+      const to = movePoint(d.at, e.clientX - d.x, e.clientY - d.y);
+      d.x = e.clientX; d.y = e.clientY;
+      const S = d.strip, c = editedCoords();
+      let [a, b] = stripEnds(S, c);
+      if (d.part === 'move') {
+        const from = unshown(d.at), by = [0, 1, 2].map((k) => to[k] - from[k]);
+        a = a.map((v, k) => v + by[k]); b = b.map((v, k) => v + by[k]);
+      } else if (d.part === 'a') {
+        a = editor.stripLock ? atRealLength(S, b, to, c) : to;
+      } else {
+        b = editor.stripLock ? atRealLength(S, a, to, c) : to;
+      }
+      d.at = shown(to);
+      setLine(S, a, b);
+      const e2 = editedCoords();
+      for (let i = S.offset; i < S.offset + S.leds; i++) { for (let k = 0; k < 3; k++) { viewer.coords[3 * i + k] = e2[3 * i + k]; } }
+      viewer.rebuild();
+      return;
+    }
     const to = moveTo(d.led, e.clientX - d.x, e.clientY - d.y);
     d.x = e.clientX; d.y = e.clientY;
     editor.moved.set(d.led, to);
