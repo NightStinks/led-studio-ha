@@ -841,6 +841,13 @@ class WledLight:
             return
         self.end_live()
         if mode == "off":
+            try:
+                held = int(wled._get(self.host, "json/state").get("lor") or 0)
+            except (wled.WledError, ValueError, TypeError):
+                held = 0
+            if held:                                # Live override is on: its owner (such as Home Assistant) has it, so leave it be
+                note("%s (%s) was left on: Live override is set on it" % (self.name, self.host))
+                return
             self._state(False)
         elif mode == "movie":
             self._state(True)

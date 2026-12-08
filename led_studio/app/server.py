@@ -1440,6 +1440,8 @@ if __name__ == "__main__":
     except OSError:
         pass
     load_scenes()
+    import ha_mqtt                                  # Home Assistant entities, when the add-on was given a broker
+    ha_mqtt.start(SCENES, mirror)
     for s in SCENES:
         lights = sum(c.leds for c in s["engine"].CONTROLLERS)
         print('Scene "%s": %s' % (s["name"], "%d lights on %d controllers" % (lights, len(s["engine"].CONTROLLERS)) if lights else "not set up yet"), flush=True)
