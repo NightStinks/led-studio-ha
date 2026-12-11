@@ -1,3 +1,6 @@
+## 0.3.2
+- A saved effect leaves a WLED controller alone while its Live override is set (for example while an automation holds the strip white), as streaming already did. It takes the strip again the next time it is played.
+
 ## 0.3.1
 - Saving an effect to a Twinkly set no longer switches the set over to it: whatever the set was showing carries on.
 

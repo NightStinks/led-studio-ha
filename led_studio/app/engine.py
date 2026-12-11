@@ -2204,7 +2204,11 @@ class Stored:
                 fx = wled.image_fx(host)
                 if fx is None:
                     raise wled.WledError("%s has no Image effect" % host)
-                segs = [s for s in wled._get(host, "json/state").get("seg", []) if int(s.get("stop", 0)) > int(s.get("start", 0))]
+                state = wled._get(host, "json/state")
+                if int(state.get("lor") or 0):      # Live override: something else (an automation) has the strip for now
+                    note("WLED at %s is on Live override: the saved effect leaves it alone" % host)
+                    continue
+                segs = [s for s in state.get("seg", []) if int(s.get("stop", 0)) > int(s.get("start", 0))]
                 over = [s for s in segs if int(s["start"]) < f["stop"] and int(s["stop"]) > f["start"]]
                 lead = next((s for s in over if int(s["start"]) == f["start"]), over[0] if over else None)
                 if lead is None:

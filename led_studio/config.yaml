@@ -1,5 +1,5 @@
 name: LED Studio
-version: "0.3.1"
+version: "0.3.2"
 slug: led_studio
 description: Design 3D light effects and play them across Twinkly, WLED, Hue and Govee lights.
 url: https://github.com/NightStinks/led-studio-ha
